@@ -2,9 +2,16 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
 
+# --- Runtime state and recovery files ---
 config.json
-config.json.bak
+*.bak
+
+# --- Saved projects and exports ---
+Projects/
+*.csv
 
 # --- OS ---
 .DS_Store
