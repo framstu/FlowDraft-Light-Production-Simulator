@@ -1,41 +1,30 @@
-# gui_windows.py
-# GUI for configuration windows
 
+# gui_windows.py -- modal windows for editing sections, pauses and times.
+#
+# Every window edits the config dict in place. On Save it writes the
+# project file, asks the engine to rebuild its section/pause state, and
+# calls back so the main window redraws.
+
+import re
 import tkinter as tk
 from tkinter import ttk, messagebox
+
 from shared import BG, PANEL, TEXT, GREEN, save_config
-import re
+import simulator
 
-_time_re = re.compile(r"^\d{2}:\d{2}$")
+TIME_RE = re.compile(r"^\d{2}:\d{2}$")
 
-def is_valid_time(s):
-    if not _time_re.match(s):
+
+def valid_time(text):
+    """Accept HH:MM with real hours and minutes."""
+    if not TIME_RE.match(text):
         return False
-    h, m = map(int, s.split(":"))
-    return 0 <= h < 24 and 0 <= m < 60
-
-
-# Scrollable container
-class ScrollableFrame(tk.Frame):
-    def __init__(self, parent, *args, **kwargs):
-        super().__init__(parent, *args, **kwargs)
-        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
-        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.inner = tk.Frame(self.canvas, bg=BG)
-        self.window_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
-
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
-
-        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", self._on_canvas_configure)
-
-    def _on_canvas_configure(self, event):
-        self.canvas.itemconfig(self.window_id, width=event.width)
+    hours, minutes = map(int, text.split(":"))
+    return 0 <= hours < 24 and 0 <= minutes < 60
 
 
 def make_modal(window, parent):
+    """Keep the window on top and block input to the main window."""
     window.transient(parent)
     window.grab_set()
     window.focus_set()
@@ -45,63 +34,84 @@ def make_modal(window, parent):
         pass
 
 
-# Windows for Section configurations
-class SectionConfigWindow(tk.Toplevel):
-    def __init__(self, parent, simulator, refresh_callback):
+def labeled_entry(parent, label, value):
+    """One grid row: label on the left, prefilled entry on the right."""
+    row = parent.grid_size()[1]
+    tk.Label(parent, text=label, bg=PANEL, fg=TEXT).grid(
+        row=row, column=0, padx=5, pady=2, sticky="w")
+    entry = tk.Entry(parent)
+    entry.insert(0, str(value))
+    entry.grid(row=row, column=1, padx=5, pady=2, sticky="w")
+    return entry
+
+
+class ScrollableFrame(tk.Frame):
+    """Vertical-scrolling area; pack rows inside self.inner."""
+
+    def __init__(self, parent):
         super().__init__(parent)
-        self.simulator, self.refresh_callback = simulator, refresh_callback
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=BG)
+        self.window_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+        self.inner.bind("<Configure>",
+                        lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>",
+                         lambda e: self.canvas.itemconfig(self.window_id, width=e.width))
+
+
+SECTION_FIELDS = ("title", "length", "step_time", "temp_sensitivity",
+                  "buffer_limit", "earliest_start")
+
+
+class SectionConfigWindow(tk.Toplevel):
+    def __init__(self, parent, sim, refresh):
+        super().__init__(parent)
+        self.sim, self.refresh = sim, refresh
         self.title("Configuration - Sections")
         self.geometry("800x600")
         self.configure(bg=BG)
         make_modal(self, parent)
-
         self.entries = {}
-        self.scroll_frame = None
-        self.build_sections()
+        self.area = None
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(side="bottom", fill="x", padx=10, pady=5)
+        ttk.Button(bar, text="+ Add section", command=self.add_section).pack(side="left", padx=5)
+        ttk.Button(bar, text="Save", command=self.save).pack(side="right", padx=5)
+        self.build()
 
-    def build_sections(self):
-        if self.scroll_frame:
-            self.scroll_frame.destroy()
-
+    def build(self):
+        if self.area:
+            self.area.destroy()
         self.entries.clear()
-        self.scroll_frame = ScrollableFrame(self)
-        self.scroll_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        self.area = ScrollableFrame(self)
+        self.area.pack(fill="both", expand=True, padx=10, pady=10)
+        for index, section in enumerate(self.sim["config"]["sections"]):
+            self.build_section(index, section)
 
-        for index, sec in enumerate(self.simulator.config["sections"]):
-            frame = tk.LabelFrame(self.scroll_frame.inner, text=sec["title"], bg=PANEL, fg=TEXT)
-            frame.pack(fill="x", padx=5, pady=5)
-
-            labels = ["title", "length", "step_time", "temp_sensitivity",
-                      "buffer_limit", "earliest_start", "pause_mode"]
-
-            for i, label in enumerate(labels):
-                tk.Label(frame, text=label, bg=PANEL, fg=TEXT).grid(row=i, column=0, padx=5, pady=2, sticky="w")
-
-                if label == "pause_mode":
-                    cb = ttk.Combobox(frame, values=["hole_size", "duration"], state="readonly", width=12)
-                    cb.set(sec.get("pause_mode", "hole_size"))
-                    cb.grid(row=i, column=1, padx=5, pady=2, sticky="w")
-                    self.entries[f"section.{index}.{label}"] = cb
-                else:
-                    entry = tk.Entry(frame)
-                    entry.insert(0, str(sec.get(label, "")))
-                    entry.grid(row=i, column=1, padx=5, pady=2, sticky="w")
-                    self.entries[f"section.{index}.{label}"] = entry
-
-            ttk.Button(frame, text="- Remove",
-                       command=lambda idx=index: self.remove_section(idx)).grid(
-                row=len(labels), column=0, columnspan=2, pady=5
-            )
-
-        btn_f = tk.Frame(self, bg=BG)
-        btn_f.pack(fill="x", padx=10, pady=5)
-
-        ttk.Button(btn_f, text="+ Add section", command=self.add_section).pack(side="left", padx=5)
-        ttk.Button(btn_f, text="Save", command=self.save_all).pack(side="right", padx=5)
+    def build_section(self, index, section):
+        frame = tk.LabelFrame(self.area.inner, text=section["title"], bg=PANEL, fg=TEXT)
+        frame.pack(fill="x", padx=5, pady=5)
+        for label in SECTION_FIELDS:
+            self.entries[(index, label)] = labeled_entry(frame, label, section.get(label, ""))
+        row = frame.grid_size()[1]
+        tk.Label(frame, text="pause_mode", bg=PANEL, fg=TEXT).grid(
+            row=row, column=0, padx=5, pady=2, sticky="w")
+        mode = ttk.Combobox(frame, values=["hole_size", "duration"], state="readonly", width=12)
+        mode.set(section.get("pause_mode", "hole_size"))
+        mode.grid(row=row, column=1, padx=5, pady=2, sticky="w")
+        self.entries[(index, "pause_mode")] = mode
+        ttk.Button(frame, text="- Remove",
+                   command=lambda idx=index: self.remove_section(idx)).grid(
+            row=row + 1, column=0, columnspan=2, pady=5)
 
     def add_section(self):
-        new_id = max([s["id"] for s in self.simulator.config["sections"]], default=0) + 1
-        self.simulator.config["sections"].append({
+        sections = self.sim["config"]["sections"]
+        new_id = max((s["id"] for s in sections), default=0) + 1
+        sections.append({
             "id": new_id,
             "title": f"Section {new_id}",
             "length": 5,
@@ -110,229 +120,194 @@ class SectionConfigWindow(tk.Toplevel):
             "buffer_limit": 2,
             "color": GREEN,
             "earliest_start": "06:00",
-            "pause_mode": "hole_size"
+            "pause_mode": "hole_size",
         })
-        save_config(self.simulator.config)
-        self.build_sections()
+        save_config(self.sim["config"])
+        self.build()
 
     def remove_section(self, index):
-        if len(self.simulator.config["sections"]) <= 1:
-            if not messagebox.askyesno("Confirm", "This is the last section. Remove anyway?"):
-                return
-        del self.simulator.config["sections"][index]
-        save_config(self.simulator.config)
-        self.build_sections()
+        sections = self.sim["config"]["sections"]
+        if len(sections) <= 1:
+            messagebox.showinfo("Sections", "The line needs at least one section.")
+            return
+        del sections[index]
+        save_config(self.sim["config"])
+        self.build()
 
-    def save_all(self):
+    def collect(self):
+        """Read and validate all fields before anything is written."""
+        values = {}
+        for index in range(len(self.sim["config"]["sections"])):
+            entry = lambda label: self.entries[(index, label)].get()  # noqa: E731
+            values[(index, "title")] = entry("title")
+            for label in ("length", "step_time", "buffer_limit"):
+                values[(index, label)] = int(entry(label))
+            if values[(index, "length")] < 1:
+                raise ValueError(f"Length of section {index + 1} must be at least 1")
+            values[(index, "temp_sensitivity")] = float(entry("temp_sensitivity"))
+            values[(index, "earliest_start")] = entry("earliest_start")
+            if not valid_time(values[(index, "earliest_start")]):
+                raise ValueError(f"Invalid time for section {index + 1}: "
+                                 f"{values[(index, 'earliest_start')]}")
+            values[(index, "pause_mode")] = entry("pause_mode")
+        return values
+
+    def save(self):
         try:
-            for index, sec in enumerate(self.simulator.config["sections"]):
-                sec["title"] = self.entries[f"section.{index}.title"].get()
-                sec["length"] = int(self.entries[f"section.{index}.length"].get())
-                sec["step_time"] = int(self.entries[f"section.{index}.step_time"].get())
-                sec["temp_sensitivity"] = float(self.entries[f"section.{index}.temp_sensitivity"].get())
-                sec["buffer_limit"] = int(self.entries[f"section.{index}.buffer_limit"].get())
-                sec["earliest_start"] = self.entries[f"section.{index}.earliest_start"].get()
-                sec["pause_mode"] = self.entries[f"section.{index}.pause_mode"].get()
-
-                if not is_valid_time(sec["earliest_start"]):
-                    raise ValueError(f"Invalid time for section {index+1}: {sec['earliest_start']}")
-
-            save_config(self.simulator.config)
-            self.simulator.load_sections()
-            self.refresh_callback()
-
-        except ValueError as ve:
-            messagebox.showerror("Error", str(ve))
+            values = self.collect()
+        except ValueError as error:
+            messagebox.showerror("Error", str(error))
+            return
+        for (index, label), value in values.items():
+            self.sim["config"]["sections"][index][label] = value
+        save_config(self.sim["config"])
+        simulator.load_sections(self.sim)
+        self.refresh()
 
 
-# Window for pause configurations
+PAUSE_FIELDS = ("name", "start_time", "duration_min", "hole_size")
+
+
 class PauseConfigWindow(tk.Toplevel):
-    def __init__(self, parent, simulator, refresh_callback):
+    def __init__(self, parent, sim, refresh):
         super().__init__(parent)
-        self.simulator, self.refresh_callback = simulator, refresh_callback
+        self.sim, self.refresh = sim, refresh
         self.title("Configuration - Pauses")
         self.geometry("800x600")
         self.configure(bg=BG)
         make_modal(self, parent)
-
         self.entries = {}
-        self.check_vars = []
-        self.scroll_frame = None
+        self.section_vars = []
+        self.area = None
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(side="bottom", fill="x", padx=10, pady=5)
+        ttk.Button(bar, text="+ Add pause", command=self.add_pause).pack(side="left", padx=5)
+        ttk.Button(bar, text="Save", command=self.save).pack(side="right", padx=5)
+        self.build()
 
-        self.build_pauses()
-
-    def build_pauses(self):
-        if self.scroll_frame:
-            self.scroll_frame.destroy()
-
+    def build(self):
+        if self.area:
+            self.area.destroy()
         self.entries.clear()
-        self.check_vars = []
+        self.section_vars = []
+        self.area = ScrollableFrame(self)
+        self.area.pack(fill="both", expand=True, padx=10, pady=10)
+        for index, pause in enumerate(self.sim["config"]["pauses"]):
+            self.build_pause(index, pause)
 
-        self.scroll_frame = ScrollableFrame(self)
-        self.scroll_frame.pack(fill="both", expand=True, padx=10, pady=10)
-
-        for index, pause in enumerate(self.simulator.config["pauses"]):
-            frame = tk.LabelFrame(self.scroll_frame.inner, text=pause.get("name", f"Pause {index+1}"),
-                                  bg=PANEL, fg=TEXT)
-            frame.pack(fill="x", padx=5, pady=5)
-
-            labels = ["name", "start_time", "duration_min", "hole_size"]
-
-            for i, label in enumerate(labels):
-                tk.Label(frame, text=label, bg=PANEL, fg=TEXT).grid(row=i, column=0, padx=5, pady=2, sticky="w")
-                e = tk.Entry(frame)
-                e.insert(0, str(pause.get(label, "")))
-                e.grid(row=i, column=1, padx=5, pady=2, sticky="w")
-                self.entries[f"pause.{index}.{label}"] = e
-
-            # Affected sections
-            tk.Label(frame, text="affected_sections", bg=PANEL, fg=TEXT).grid(
-                row=len(labels), column=0, padx=5, pady=2, sticky="nw"
-            )
-
-            sec_frame = tk.Frame(frame, bg=PANEL)
-            sec_frame.grid(row=len(labels), column=1, padx=5, pady=2, sticky="w")
-
-            sec_vars = []
-            for s in self.simulator.config["sections"]:
-                var = tk.BooleanVar(value=(s["id"] in pause.get("affected_sections", [])))
-                cb = tk.Checkbutton(sec_frame, text=s["title"], variable=var,
-                                    bg=PANEL, fg=TEXT, selectcolor=PANEL)
-                cb.pack(anchor="w")
-                sec_vars.append((s["id"], var))
-
-            self.check_vars.append(sec_vars)
-
-            ttk.Button(frame, text="Remove",
-                       command=lambda idx=index: self.remove_pause(idx)).grid(
-                row=len(labels)+1, column=0, columnspan=2, pady=5
-            )
-
-        bf = tk.Frame(self, bg=BG)
-        bf.pack(fill="x", padx=10, pady=5)
-
-        ttk.Button(bf, text="+ Add pause", command=self.add_pause).pack(side="left", padx=5)
-        ttk.Button(bf, text="Save", command=self.save_all).pack(side="right", padx=5)
+    def build_pause(self, index, pause):
+        frame = tk.LabelFrame(self.area.inner, text=pause.get("name", f"Pause {index + 1}"),
+                              bg=PANEL, fg=TEXT)
+        frame.pack(fill="x", padx=5, pady=5)
+        for label in PAUSE_FIELDS:
+            self.entries[(index, label)] = labeled_entry(frame, label, pause.get(label, ""))
+        row = frame.grid_size()[1]
+        tk.Label(frame, text="affected_sections", bg=PANEL, fg=TEXT).grid(
+            row=row, column=0, padx=5, pady=2, sticky="nw")
+        boxes = tk.Frame(frame, bg=PANEL)
+        boxes.grid(row=row, column=1, padx=5, pady=2, sticky="w")
+        self.section_vars.append([])
+        for section in self.sim["config"]["sections"]:
+            var = tk.BooleanVar(value=(section["id"] in pause.get("affected_sections", [])))
+            tk.Checkbutton(boxes, text=section["title"], variable=var,
+                           bg=PANEL, fg=TEXT, selectcolor=PANEL).pack(anchor="w")
+            self.section_vars[-1].append((section["id"], var))
+        ttk.Button(frame, text="Remove",
+                   command=lambda idx=index: self.remove_pause(idx)).grid(
+            row=row + 1, column=0, columnspan=2, pady=5)
 
     def add_pause(self):
-        self.simulator.config["pauses"].append({
-            "name": f"Pause {len(self.simulator.config['pauses'])+1}",
+        pauses = self.sim["config"]["pauses"]
+        pauses.append({
+            "name": f"Pause {len(pauses) + 1}",
             "start_time": "10:00",
             "duration_min": 15,
-            "affected_sections": [s["id"] for s in self.simulator.config["sections"][:2]],
-            "hole_size": 5
+            "affected_sections": [s["id"] for s in self.sim["config"]["sections"][:2]],
+            "hole_size": 5,
         })
-        save_config(self.simulator.config)
-        self.build_pauses()
+        save_config(self.sim["config"])
+        self.build()
 
     def remove_pause(self, index):
-        if len(self.simulator.config["pauses"]) <= 1:
-            if not messagebox.askyesno("Confirm", "This is the last pause. Remove anyway?"):
-                return
-        del self.simulator.config["pauses"][index]
-        save_config(self.simulator.config)
-        self.build_pauses()
+        pauses = self.sim["config"]["pauses"]
+        if len(pauses) <= 1 and not messagebox.askyesno(
+                "Confirm", "This is the last pause. Remove anyway?"):
+            return
+        del pauses[index]
+        save_config(self.sim["config"])
+        self.build()
 
-    def save_all(self):
+    def collect(self):
+        values = {}
+        for index in range(len(self.sim["config"]["pauses"])):
+            entry = lambda label: self.entries[(index, label)].get()  # noqa: E731
+            values[(index, "name")] = entry("name")
+            values[(index, "start_time")] = entry("start_time")
+            if not valid_time(values[(index, "start_time")]):
+                raise ValueError(f"Invalid time for pause {index + 1}: "
+                                 f"{values[(index, 'start_time')]}")
+            values[(index, "duration_min")] = int(entry("duration_min"))
+            values[(index, "hole_size")] = int(entry("hole_size"))
+            values[(index, "affected_sections")] = [
+                section_id for section_id, var in self.section_vars[index] if var.get()
+            ]
+        return values
+
+    def save(self):
         try:
-            for index, p in enumerate(self.simulator.config["pauses"]):
-                p["name"] = self.entries[f"pause.{index}.name"].get()
-                p["start_time"] = self.entries[f"pause.{index}.start_time"].get()
-
-                if not is_valid_time(p["start_time"]):
-                    raise ValueError(f"Invalid time for pause {index+1}: {p['start_time']}")
-
-                p["duration_min"] = int(self.entries[f"pause.{index}.duration_min"].get())
-                p["hole_size"] = int(self.entries[f"pause.{index}.hole_size"].get())
-
-                ids = []
-                for sid, var in self.check_vars[index]:
-                    if var.get():
-                        ids.append(sid)
-                p["affected_sections"] = ids
-
-            save_config(self.simulator.config)
-            self.simulator.load_pauses()
-            self.refresh_callback()
-
-        except ValueError as ve:
-            messagebox.showerror("Error", str(ve))
+            values = self.collect()
+        except ValueError as error:
+            messagebox.showerror("Error", str(error))
+            return
+        for (index, label), value in values.items():
+            self.sim["config"]["pauses"][index][label] = value
+        save_config(self.sim["config"])
+        simulator.load_pauses(self.sim)
+        self.refresh()
 
 
-# Time configuration window
+TIME_FIELDS = (
+    ("start_time", "Start time (HH:MM)"),
+    ("end_time", "End time (HH:MM)"),
+    ("max_cycle_time_min", "Max cycle time (min)"),
+    ("starvation_threshold_min", "Starvation threshold (min)"),
+)
+
+
 class TimeConfigWindow(tk.Toplevel):
-    def __init__(self, parent, simulator, refresh_callback):
+    def __init__(self, parent, sim, refresh):
         super().__init__(parent)
-        self.simulator, self.refresh_callback = simulator, refresh_callback
+        self.sim, self.refresh = sim, refresh
         self.title("Configuration - Time")
         self.geometry("400x260")
         self.configure(bg=BG)
         make_modal(self, parent)
+        self.entries = {}
+        form = tk.Frame(self, bg=BG)
+        form.pack(fill="both", expand=True, padx=10, pady=10)
+        factory = self.sim["config"]["factory"]
+        for key, label in TIME_FIELDS:
+            self.entries[key] = labeled_entry(form, label, factory.get(key, ""))
+        ttk.Button(form, text="Save", command=self.save).grid(
+            row=form.grid_size()[1], column=0, columnspan=2, pady=10)
 
-        f = tk.Frame(self, bg=BG)
-        f.pack(fill="both", expand=True, padx=10, pady=10)
-
-        factory = self.simulator.config["factory"]
-
-        # Start time
-        tk.Label(f, text="Start time (HH:MM)", bg=BG, fg=TEXT).grid(row=0, column=0, sticky="w", pady=2)
-        self.start_entry = tk.Entry(f)
-        self.start_entry.insert(0, factory.get("start_time", "06:00"))
-        self.start_entry.grid(row=0, column=1, pady=2, sticky="w")
-
-        # End time
-        tk.Label(f, text="End time (HH:MM)", bg=BG, fg=TEXT).grid(row=1, column=0, sticky="w", pady=2)
-        self.end_entry = tk.Entry(f)
-        self.end_entry.insert(0, factory.get("end_time", "16:00"))
-        self.end_entry.grid(row=1, column=1, pady=2, sticky="w")
-
-        # Max cycle time
-        tk.Label(f, text="Max cycle time (min)", bg=BG, fg=TEXT).grid(row=2, column=0, sticky="w", pady=2)
-        self.limit_entry = tk.Entry(f)
-        self.limit_entry.insert(0, str(factory.get("max_cycle_time_min", 60)))
-        self.limit_entry.grid(row=2, column=1, pady=2, sticky="w")
-
-        # Starvation
-        tk.Label(f, text="Starvation threshold (min)", bg=BG, fg=TEXT).grid(row=3, column=0, sticky="w", pady=2)
-        self.starv_entry = tk.Entry(f)
-        self.starv_entry.insert(0, str(factory.get("starvation_threshold_min", 5)))
-        self.starv_entry.grid(row=3, column=1, pady=2, sticky="w")
-
-        ttk.Button(f, text="Save", command=self.save_all).grid(row=4, column=0, columnspan=2, pady=10)
-
-    def save_all(self):
+    def save(self):
         try:
-            start = self.start_entry.get()
-            end = self.end_entry.get()
-
-            if not is_valid_time(start):
+            start = self.entries["start_time"].get()
+            end = self.entries["end_time"].get()
+            if not valid_time(start):
                 raise ValueError(f"Invalid start time: {start}")
-            if not is_valid_time(end):
+            if not valid_time(end):
                 raise ValueError(f"Invalid end time: {end}")
-
-            limit = int(self.limit_entry.get())
-            starv = int(self.starv_entry.get())
-
-            f = self.simulator.config["factory"]
-            f["start_time"] = start
-            f["end_time"] = end
-            f["max_cycle_time_min"] = limit
-            f["starvation_threshold_min"] = starv
-
-            save_config(self.simulator.config)
-
-            # Update start/stop time
-            self.simulator.start_time_str = f["start_time"]
-            self.simulator.end_time_str = f["end_time"]
-            self.simulator.start_time_sec = self.simulator.time_str_to_sec(self.simulator.start_time_str)
-            self.simulator.end_time_sec = self.simulator.time_str_to_sec(self.simulator.end_time_str)
-
-            if self.simulator.end_time_sec <= self.simulator.start_time_sec:
-                self.simulator.end_time_sec += 24 * 3600
-
-            self.simulator.starvation_threshold_sec = starv * 60
-
-            self.refresh_callback()
-
-        except ValueError as ve:
-            messagebox.showerror("Error!", str(ve))
+            limit = int(self.entries["max_cycle_time_min"].get())
+            threshold = int(self.entries["starvation_threshold_min"].get())
+        except ValueError as error:
+            messagebox.showerror("Error!", str(error))
+            return
+        factory = self.sim["config"]["factory"]
+        factory["start_time"] = start
+        factory["end_time"] = end
+        factory["max_cycle_time_min"] = limit
+        factory["starvation_threshold_min"] = threshold
+        save_config(self.sim["config"])
+        self.refresh()

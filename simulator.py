@@ -1,253 +1,335 @@
-# simulator.py
-# Main functions for the simulator
 
-from models import Section, Unit
-from shared import RED, YELLOW, GREEN
+# simulator.py -- the complete simulation engine.
+#
+# Plain functions on plain data, no classes. All mutable state of a running
+# session lives in one dict, `sim`, passed explicitly to every function:
+#
+#   sim = {
+#     "config":        the project config dict (factory, visual, sections, pauses)
+#     "sections":      one state dict per production section, see load_sections
+#     "pauses":        one state dict per pause, see load_pauses
+#     "time":          float, simulated seconds since factory start
+#     "next_uid":      int, id given to the next unit
+#     "finished":      units that have left the line, in order
+#     "late":          units predicted to exceed the max cycle time
+#     "starving":      True once starvation has lasted past the threshold
+#     "starved_since": float, simulated seconds of continuous starvation
+#     "last_inflow":   float, sim time of the last inflow attempt
+#   }
+#
+# A unit is {"uid": int, "start": float, "hole": bool, "done": float or None}.
+# A section slot holds either a unit dict or None.
+#
+# Determinism contract: the same config always produces the same state
+# sequence. Replay, statistics and undo all build on that, so nothing in
+# this module may use randomness or read the real clock.
+
+from shared import GREEN, YELLOW, RED
+
+INFLOW_INTERVAL = 10  # simulated seconds between inflow attempts
 
 
-class Simulator:
-    def __init__(self, config):
-        self.config = config
-        self.speed_factor = 1.0 # Init standard speed for avoiding crashes
-        self.sections = []
-        self.pauses = []
+# time
 
-        # Time window
-        self.start_time_str = config["factory"].get("start_time", "06:00")
-        self.end_time_str = config["factory"].get("end_time", "16:00")
-        self.start_time_sec = self.time_str_to_sec(self.start_time_str)
-        self.end_time_sec = self.time_str_to_sec(self.end_time_str)
-        if self.end_time_sec <= self.start_time_sec:
-            self.end_time_sec += 24 * 3600
+def time_to_sec(text):
+    """'10:30' -> 37800. Text must be HH:MM."""
+    hours, minutes = text.split(":")
+    return int(hours) * 3600 + int(minutes) * 60
 
-        # Starvation
-        self.starvation_threshold_sec = config["factory"].get("starvation_threshold_min", 5) * 60
 
-        # Load config
-        self.load_sections()
-        self.load_pauses()
+def day_start(sim):
+    return time_to_sec(sim["config"]["factory"].get("start_time", "06:00"))
 
-        # Reset state
-        self.reset_state()
 
-    # Reset
-    def reset_state(self):
-        self.time = 0.0
-        self.unit_counter = 0
-        self.finished = []
-        self.predicted_late = 0
+def day_end(sim):
+    """Factory end time; end before start means a night shift (next day)."""
+    end = time_to_sec(sim["config"]["factory"].get("end_time", "16:00"))
+    if end <= day_start(sim):
+        end += 24 * 3600
+    return end
 
-        # Global starvation
-        self.section3_starved = False
-        self.section3_starved_duration = 0.0
 
-        # Inflow timer
-        self.last_inflow_time = 0.0
+def shift_sec(sim, text):
+    """'HH:MM' on the factory timeline. Night shift: early hours are next day."""
+    seconds = time_to_sec(text)
+    if seconds < day_end(sim) - 24 * 3600:
+        seconds += 24 * 3600
+    return seconds
 
-    def reset(self):
-        self.reset_state()
-        self.load_sections()
-        self.load_pauses()
 
-    # Helpers for timekeeping
-    def time_str_to_sec(self, time_str: str) -> int:
-        h, m = map(int, time_str.split(":"))
-        return h * 3600 + m * 60
+def now_sec(sim):
+    """Absolute time of day, in seconds (factory start + sim time)."""
+    return day_start(sim) + sim["time"]
 
-    def current_abs_time(self):
-        return self.start_time_sec + self.time
 
-    def current_clock(self):
-        total = self.start_time_sec + int(self.time)
-        h = (total // 3600) % 24
-        m = (total % 3600) // 60
-        s = total % 60
-        return f"{h:02}:{m:02}:{s:02}"
+def clock(sim):
+    """Clock text for the GUI, e.g. '10:30:00'."""
+    total = int(now_sec(sim))
+    h, m, s = (total // 3600) % 24, (total % 3600) // 60, total % 60
+    return f"{h:02}:{m:02}:{s:02}"
 
-    # Load config
-    def load_sections(self):
-        self.sections.clear()
-        for cfg in self.config["sections"]:
-            sec = Section(cfg)
-            sec.earliest_start_sec = self.time_str_to_sec(sec.earliest_start_str)
-            self.sections.append(sec)
 
-    def load_pauses(self):
-        self.pauses.clear()
-        for p in self.config.get("pauses", []):
-            start = self.time_str_to_sec(p["start_time"])
-            dur = p.get("duration_min", 0) * 60
-            self.pauses.append({
-                "name": p.get("name", ""),
-                "start_sec": start,
-                "end_sec": start + dur,
-                "affected_sections": p.get("affected_sections", []),
-                "hole_size": p.get("hole_size", 0),
-                "holes_created": 0,
-                "was_active": False
-            })
+# state
 
-    # Pause helpers
-    def active_pauses(self):
-        now = self.current_abs_time()
-        return [p for p in self.pauses if p["start_sec"] <= now < p["end_sec"]]
+def load_sections(sim):
+    """(Re)build section state from config. Slots always start empty."""
+    sim["sections"] = [
+        {
+            "cfg": cfg,
+            "start_sec": shift_sec(sim, cfg.get("earliest_start", "06:00")),
+            "last_move": 0.0,
+            "slots": [None] * int(cfg.get("length", 5)),
+        }
+        for cfg in sim["config"]["sections"]
+    ]
 
-    def section_in_pause(self, sec_id):
-        now = self.current_abs_time()
-        for p in self.pauses:
-            if p["start_sec"] <= now < p["end_sec"]:
-                if sec_id in p["affected_sections"]:
-                    return True
-        return False
 
-    # Work In Progress // Formatting
-    def wip(self):
-        return sum(
-            1 for sec in self.sections for slot in sec.slots
-            if slot.unit and not slot.unit.is_hole
-        )
+def load_pauses(sim):
+    """(Re)build pause state from config. 'made' counts holes created."""
+    sim["pauses"] = []
+    for p in sim["config"].get("pauses", []):
+        start = shift_sec(sim, p["start_time"])
+        sim["pauses"].append({
+            "name": p.get("name", ""),
+            "start_sec": start,
+            "end_sec": start + p.get("duration_min", 0) * 60,
+            "sections": p.get("affected_sections", []),
+            "hole_size": p.get("hole_size", 0),
+            "made": 0,
+            "active": False,
+        })
 
-    def traffic_color(self):
-        w = self.wip()
-        f = self.config["factory"]
-        if w >= f["critical_wip"]:
-            return RED
-        if w >= f["warning_wip"]:
-            return YELLOW
-        return GREEN
 
-    # Inflow
-    def add_unit(self):
-        first = self.sections[0]
-        if first.slots[0].unit is None:
-            first.slots[0].unit = Unit(self.unit_counter, self.time)
-            self.unit_counter += 1
-            return True
-        return False
+def new_sim(config):
+    """Create the session state for a config."""
+    sim = {
+        "config": config,
+        "sections": [],
+        "pauses": [],
+        "time": 0.0,
+        "next_uid": 0,
+        "finished": [],
+        "late": 0,
+        "starving": False,
+        "starved_since": 0.0,
+        "last_inflow": 0.0,
+    }
+    reset(sim)
+    return sim
 
-    def add_hole(self):
-        first = self.sections[0]
-        if first.slots[0].unit is None:
-            first.slots[0].unit = Unit(-1, self.time, is_hole=True)
-            return True
-        return False
 
-    # Logics for moving
-    def move_section(self, idx):
-        sec = self.sections[idx]
-        now_abs = self.current_abs_time()
+def reset(sim):
+    """Back to factory start: empty line, no units, no history."""
+    sim["time"] = 0.0
+    sim["next_uid"] = 0
+    sim["finished"] = []
+    sim["late"] = 0
+    sim["starving"] = False
+    sim["starved_since"] = 0.0
+    sim["last_inflow"] = 0.0
+    load_sections(sim)
+    load_pauses(sim)
 
-        if now_abs < sec.earliest_start_sec:
-            return
 
-        step = max(1, int(sec.step_time * sec.temp_sensitivity))
-        if (self.time - sec.last_move) < step:
-            return
+# metrics
 
-        # Internal shift
-        for i in range(sec.length - 1, 0, -1):
-            if sec.slots[i - 1].unit and not sec.slots[i].unit:
-                sec.slots[i].unit = sec.slots[i - 1].unit
-                sec.slots[i - 1].unit = None
+def step_sec(section):
+    """Simulated seconds one slot-advance takes in this section."""
+    cfg = section["cfg"]
+    return max(1, int(cfg.get("step_time", 120) * cfg.get("temp_sensitivity", 1.0)))
 
-        # Output
-        last = sec.slots[-1].unit
-        if last:
-            if idx + 1 < len(self.sections):
-                nxt = self.sections[idx + 1]
-                if nxt.slots[0].unit is None:
-                    nxt.slots[0].unit = last
-                    sec.slots[-1].unit = None
-            else:
-                last.finished_time = self.time
-                self.finished.append(last)
-                sec.slots[-1].unit = None
 
-        sec.last_move = self.time
+def wip(sim):
+    """Units in the line right now. Holes do not count."""
+    return sum(
+        1
+        for sec in sim["sections"]
+        for unit in sec["slots"]
+        if unit and not unit["hole"]
+    )
 
-    # Prediction
-    def update_prediction(self):
-        self.predicted_late = 0
-        limit = self.config["factory"]["max_cycle_time_min"] * 60
 
-        for i, sec in enumerate(self.sections):
-            step = max(1, int(sec.step_time * sec.temp_sensitivity))
-            for j, slot in enumerate(sec.slots):
-                if slot.unit and not slot.unit.is_hole:
-                    rem = (sec.length - 1 - j) * step
-                    for nxt in self.sections[i + 1:]:
-                        rem += nxt.length * max(1, int(nxt.step_time * nxt.temp_sensitivity))
-                    if (self.time - slot.unit.start_time + rem) > limit:
-                        self.predicted_late += 1
+def traffic_color(sim):
+    """Green/yellow/red from work-in-progress against the thresholds."""
+    factory = sim["config"]["factory"]
+    count = wip(sim)
+    if count >= factory.get("critical_wip", 24):
+        return RED
+    if count >= factory.get("warning_wip", 20):
+        return YELLOW
+    return GREEN
 
-    # Starvation, section 3
-    def update_starvation(self):
-        now_abs = self.current_abs_time()
 
-        starving = False
-        for sec in self.sections:
-            if now_abs < sec.earliest_start_sec:
+def count_late(sim):
+    """Predict units that will exceed the cycle time limit, store in sim['late']."""
+    limit = sim["config"]["factory"].get("max_cycle_time_min", 60) * 60
+    late = 0
+    for i, sec in enumerate(sim["sections"]):
+        for j, unit in enumerate(sec["slots"]):
+            if not unit or unit["hole"]:
                 continue
-            if not self.section_in_pause(sec.id) and sec.slots[0].unit is None:
-                starving = True
-                break
+            remaining = (len(sec["slots"]) - 1 - j) * step_sec(sec)
+            for later in sim["sections"][i + 1:]:
+                remaining += len(later["slots"]) * step_sec(later)
+            if sim["time"] - unit["start"] + remaining > limit:
+                late += 1
+    sim["late"] = late
 
-        if starving:
-            self.section3_starved_duration += self.speed_factor
-        else:
-            self.section3_starved_duration = 0.0
 
-        self.section3_starved = (
-            self.section3_starved_duration >= self.starvation_threshold_sec
-        )
+# pauses
 
-    # Ticker
-    def tick(self):
-        if self.start_time_sec + self.time >= self.end_time_sec:
-            return False
+def active_pauses(sim):
+    now = now_sec(sim)
+    return [p for p in sim["pauses"] if p["start_sec"] <= now < p["end_sec"]]
 
-        self.time += self.speed_factor
-        now_abs = self.current_abs_time()
 
-        # Pause
-        for p in self.pauses:
-            active = p["start_sec"] <= now_abs < p["end_sec"]
-            if active and not p["was_active"]:
-                p["was_active"] = True
-                p["holes_created"] = 0
-                self.last_inflow_time = self.time - 10
-            elif not active and p["was_active"]:
-                p["was_active"] = False
+def in_pause(sim, section_id):
+    """Is this section standing still because of an active pause?"""
+    now = now_sec(sim)
+    return any(
+        p["start_sec"] <= now < p["end_sec"] and section_id in p["sections"]
+        for p in sim["pauses"]
+    )
 
-        # Move sections
-        for i in range(len(self.sections)):
-            self.move_section(i)
 
-        self.update_prediction()
-        self.update_starvation()
+# movement
 
-        # Inflow
-        if (self.time - self.last_inflow_time) >= 10:
-            active = self.active_pauses()
-            if active:
-                # Duration mode?
-                duration_mode = any(
-                    sec.pause_mode == "duration"
-                    for p in active
-                    for sec in self.sections
-                    if sec.id in p["affected_sections"]
-                )
+def move_unit(section, index):
+    """Advance one slot inside a section: slot i-1 -> slot i, if i is empty."""
+    slots = section["slots"]
+    if slots[index - 1] and not slots[index]:
+        slots[index] = slots[index - 1]
+        slots[index - 1] = None
 
-                if duration_mode:
-                    self.add_hole()
-                else:
-                    for p in active:
-                        if p["holes_created"] < p["hole_size"]:
-                            if self.add_hole():
-                                p["holes_created"] += 1
-            else:
-                self.add_unit()
 
-            self.last_inflow_time = self.time
+def hand_off(sim, section_index):
+    """Move the unit at the section end into the next section, or out of the line."""
+    sec = sim["sections"][section_index]
+    unit = sec["slots"][-1]
+    if not unit:
+        return
+    if section_index + 1 < len(sim["sections"]):
+        target = sim["sections"][section_index + 1]["slots"]
+        if target[0] is None:
+            target[0] = unit
+            sec["slots"][-1] = None
+    else:
+        unit["done"] = sim["time"]
+        sim["finished"].append(unit)
+        sec["slots"][-1] = None
 
-        return True
+
+def step_section(sim, section_index):
+    """One section's advance, if its step time has elapsed.
+
+    Walks backwards so every unit moves at most one slot per tick;
+    that is what keeps the tick deterministic.
+    """
+    sec = sim["sections"][section_index]
+    if now_sec(sim) < sec["start_sec"]:
+        return
+    # 'duration' mode: the section stands still during its pauses.
+    if sec["cfg"].get("pause_mode") == "duration" and in_pause(sim, sec["cfg"].get("id")):
+        return
+    if sim["time"] - sec["last_move"] < step_sec(sec):
+        return
+    for index in range(len(sec["slots"]) - 1, 0, -1):
+        move_unit(sec, index)
+    hand_off(sim, section_index)
+    sec["last_move"] = sim["time"]
+
+
+# inflow
+
+def add_unit(sim):
+    """Feed one unit into the line head. Returns False if the head is full."""
+    head = sim["sections"][0]["slots"]
+    if head[0] is not None:
+        return False
+    head[0] = {"uid": sim["next_uid"], "start": sim["time"], "hole": False, "done": None}
+    sim["next_uid"] += 1
+    return True
+
+
+def add_hole(sim):
+    """Feed one hole into the line head. Returns False if the head is full."""
+    head = sim["sections"][0]["slots"]
+    if head[0] is not None:
+        return False
+    head[0] = {"uid": -1, "start": sim["time"], "hole": True, "done": None}
+    return True
+
+
+def uses_holes(sim, pause):
+    """Does the pause affect any section in 'hole_size' mode?"""
+    return any(
+        sec["cfg"].get("id") in pause["sections"]
+        and sec["cfg"].get("pause_mode", "hole_size") == "hole_size"
+        for sec in sim["sections"]
+    )
+
+
+def inflow(sim):
+    """Feed the line: units normally, holes during a 'hole_size' pause."""
+    pauses = [p for p in active_pauses(sim) if uses_holes(sim, p)]
+    if not pauses:
+        add_unit(sim)
+        return
+    for p in pauses:
+        if p["made"] < p["hole_size"] and add_hole(sim):
+            p["made"] += 1
+
+
+# starvation
+
+def update_starvation(sim):
+    """Flag starvation when a started, unpaused section stands without input."""
+    starving = any(
+        now_sec(sim) >= sec["start_sec"]
+        and not in_pause(sim, sec["cfg"].get("id", 0))
+        and sec["slots"][0] is None
+        for sec in sim["sections"]
+    )
+    if starving:
+        sim["starved_since"] += 1
+    else:
+        sim["starved_since"] = 0.0
+    threshold = sim["config"]["factory"].get("starvation_threshold_min", 5) * 60
+    sim["starving"] = sim["starved_since"] >= threshold
+
+
+# tick
+
+def tick(sim):
+    """Advance the simulation by one second. Returns False at day end.
+
+    The order below is part of the contract; changing it changes the run.
+    """
+    if now_sec(sim) >= day_end(sim):
+        return False
+
+    sim["time"] += 1
+    now = now_sec(sim)
+
+    # Pause edges: on activation, reset the hole budget and feed at once.
+    for p in sim["pauses"]:
+        active = p["start_sec"] <= now < p["end_sec"]
+        if active and not p["active"]:
+            p["active"] = True
+            p["made"] = 0
+            sim["last_inflow"] = sim["time"] - INFLOW_INTERVAL
+        elif not active and p["active"]:
+            p["active"] = False
+
+    # Movement, downstream section first, so that space is freed before hand-off.
+    for section_index in reversed(range(len(sim["sections"]))):
+        step_section(sim, section_index)
+
+    count_late(sim)
+    update_starvation(sim)
+
+    if sim["time"] - sim["last_inflow"] >= INFLOW_INTERVAL:
+        inflow(sim)
+        sim["last_inflow"] = sim["time"]
+
+    return True
